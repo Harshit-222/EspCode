@@ -191,6 +191,7 @@ jobs:
             -e '/^CT_ISL_NEEDED=/d' \
             -e '/^CT_DEBUG_GDB=/d' \
             -e '/^CT_LOG_PROGRESS_BAR=/d' \
+            -e '/^CT_STRIP_HOST_TOOLCHAIN_EXECUTABLES=/d' \
             -e '/^CT_EXTRA_CFLAGS_FOR_BUILD=/d' \
             -e '/^CT_EXTRA_CFLAGS_FOR_HOST=/d' \
             -e '/^CT_EXTRA_CXXFLAGS_FOR_HOST=/d' \
@@ -206,12 +207,13 @@ jobs:
             echo "CT_EXTRA_CFLAGS_FOR_BUILD=\"-O2 -g0\""
             echo "CT_EXTRA_CFLAGS_FOR_HOST=\"-O2 -g0 -fPIC\""
             echo "CT_EXTRA_CXXFLAGS_FOR_HOST=\"-O2 -g0 -fPIC\""
-            echo "CT_EXTRA_LDFLAGS_FOR_HOST=\"-s\""
+            echo "CT_EXTRA_LDFLAGS_FOR_HOST=\"-s -Wl,--no-relax\""
             echo "CT_CC_GCC_EXTRA_CONFIG_ARRAY=\"--disable-libstdcxx-pch\""
             echo "# CT_CC_GCC_USE_GRAPHITE is not set"
             echo "# CT_ISL is not set"
             echo "# CT_DEBUG_GDB is not set"
             echo "# CT_LOG_PROGRESS_BAR is not set"
+            echo "# CT_STRIP_HOST_TOOLCHAIN_EXECUTABLES is not set"
           } >> .config
           ./ct-ng olddefconfig
 
@@ -237,14 +239,15 @@ jobs:
           make_shim gcc "\"${CC_BIN}\" -fPIC"
           make_shim g++ "\"${CXX_BIN}\" -fPIC"
           make_shim as "\"${CC_BIN}\" -c"
-          make_shim ld "\"${TOOLCHAIN}/ld.lld\""
+          make_shim ld "\"${TOOLCHAIN}/ld.lld\" --no-relax"
           make_shim ar "\"${TOOLCHAIN}/llvm-ar\""
           make_shim nm "\"${TOOLCHAIN}/llvm-nm\""
           make_shim objcopy "\"${TOOLCHAIN}/llvm-objcopy\""
           make_shim objdump "\"${TOOLCHAIN}/llvm-objdump\""
           make_shim ranlib "\"${TOOLCHAIN}/llvm-ranlib\""
           make_shim readelf "\"${TOOLCHAIN}/llvm-readelf\""
-          make_shim strip "\"${TOOLCHAIN}/llvm-strip\""
+          printf '#!/usr/bin/env bash\nargs=()\nfor a in "$@"; do [[ "$a" == "-v" ]] || args+=("$a"); done\nexec "%s" "${args[@]}"\n' "${TOOLCHAIN}/llvm-strip" > "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-strip"
+          chmod +x "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-strip"
           make_shim strings "\"${TOOLCHAIN}/llvm-strings\""
           make_shim size "\"${TOOLCHAIN}/llvm-size\""
 
