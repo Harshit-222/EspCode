@@ -163,18 +163,24 @@ jobs:
             CXX_BIN="${TOOLCHAIN}/armv7a-linux-androideabi26-clang++"
           fi
 
-          git clone --depth 1 --branch esp-14.2.0_20241119 https://github.com/espressif/crosstool-NG.git "$RUNNER_TEMP/ct-ng"
+          git clone --depth 1 --recurse-submodules --shallow-submodules \
+            --branch esp-14.2.0_20241119 \
+            https://github.com/espressif/crosstool-NG.git "$RUNNER_TEMP/ct-ng"
           cd "$RUNNER_TEMP/ct-ng"
           ./bootstrap
           ./configure --enable-local
           make -j"$(nproc)"
 
           ./ct-ng "${ARCH}"
+          sed -i '/^CT_CC_GCC_USE_GRAPHITE=/d; /^CT_ISL=/d; /^CT_ISL_NEEDED=/d; /^CT_DEBUG_GDB=/d' .config
           {
             echo "CT_CANADIAN=y"
             echo "CT_HOST=\"${HOST_TRIPLE}\""
             echo "CT_HOST_PREFIX=\"${HOST_TRIPLE}-\""
             echo "CT_PREFIX_DIR=\"${RUNNER_TEMP}/stage-gcc/arduino-data/packages/esp32/tools/${ARCH}/14.2.0\""
+            echo "# CT_CC_GCC_USE_GRAPHITE is not set"
+            echo "# CT_ISL is not set"
+            echo "# CT_DEBUG_GDB is not set"
           } >> .config
           ./ct-ng olddefconfig
 
