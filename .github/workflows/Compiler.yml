@@ -55,6 +55,7 @@ jobs:
         run: |
           curl -fsSL "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip" -o /tmp/ndk.zip
           unzip -q /tmp/ndk.zip -d /tmp
+          rm -f /tmp/ndk.zip
           echo "ANDROID_NDK_HOME=/tmp/android-ndk-${NDK_VERSION}" >> "$GITHUB_ENV"
 
       - name: Build arduino-cli (GOOS=android CGO_ENABLED=1)
@@ -82,6 +83,7 @@ jobs:
           RANLIB="${TOOLCHAIN}/llvm-ranlib" \
           ./configure --host="${{ matrix.ndk_triple }}" --disable-external-sort
           make -j"$(nproc)"
+          "${TOOLCHAIN}/llvm-strip" --strip-unneeded ctags || true
           cp ctags "$STAGE/bin/ctags"
 
       - name: Package arduino-cli & tools zip
@@ -112,6 +114,7 @@ jobs:
 
           curl -fsSL "https://github.com/espressif/arduino-esp32/releases/download/${CORE_VER}/esp32-${CORE_VER}.zip" -o /tmp/core.zip
           unzip -q /tmp/core.zip -d /tmp/core-extract
+          rm -f /tmp/core.zip
           cp -r /tmp/core-extract/esp32-${CORE_VER}/* "$CORE_DIR/"
 
           if [ -f toolchain-builder/platform.local.txt ]; then
@@ -138,6 +141,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Free disk space on runner (~25-30 GB)
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /usr/share/swift
+          df -h /
+
       - name: Install crosstool-NG dependencies & Android NDK
         run: |
           sudo apt-get update -qq
@@ -145,6 +153,7 @@ jobs:
             libncurses-dev libtool-bin make patch texinfo unzip xz-utils zstd python3
           curl -fsSL "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip" -o /tmp/ndk.zip
           unzip -q /tmp/ndk.zip -d /tmp
+          rm -f /tmp/ndk.zip
           echo "ANDROID_NDK_HOME=/tmp/android-ndk-${NDK_VERSION}" >> "$GITHUB_ENV"
 
       - name: Canadian-cross build ${{ matrix.arch }} via espressif/crosstool-NG
@@ -171,13 +180,14 @@ jobs:
           ./configure --enable-local
           make -j"$(nproc)"
 
+          PREFIX_DIR="${RUNNER_TEMP}/stage-gcc/arduino-data/packages/esp32/tools/${ARCH}/14.2.0"
           ./ct-ng "${ARCH}"
           sed -i '/^CT_CC_GCC_USE_GRAPHITE=/d; /^CT_ISL=/d; /^CT_ISL_NEEDED=/d; /^CT_DEBUG_GDB=/d' .config
           {
             echo "CT_CANADIAN=y"
             echo "CT_HOST=\"${HOST_TRIPLE}\""
             echo "CT_HOST_PREFIX=\"${HOST_TRIPLE}-\""
-            echo "CT_PREFIX_DIR=\"${RUNNER_TEMP}/stage-gcc/arduino-data/packages/esp32/tools/${ARCH}/14.2.0\""
+            echo "CT_PREFIX_DIR=\"${PREFIX_DIR}\""
             echo "# CT_CC_GCC_USE_GRAPHITE is not set"
             echo "# CT_ISL is not set"
             echo "# CT_DEBUG_GDB is not set"
@@ -188,6 +198,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/build-target-tc"
           curl -fsSL "https://github.com/espressif/crosstool-NG/releases/download/esp-14.2.0_20241119/${ARCH}-14.2.0_20241119-x86_64-linux-gnu.tar.xz" -o /tmp/target-tc.tar.xz
           tar -xf /tmp/target-tc.tar.xz -C "$RUNNER_TEMP/build-target-tc"
+          rm -f /tmp/target-tc.tar.xz
 
           # Use exec wrappers (not symlinks) so NDK clang scripts and multi-call llvm/lld binaries resolve argv[0] correctly
           mkdir -p "$RUNNER_TEMP/host-shims"
@@ -215,6 +226,11 @@ jobs:
           "${HOST_TRIPLE}-gcc" -v
 
           ./ct-ng build || { tail -n 120 build.log; exit 1; }
+
+          # Zero-compromise size trim: remove docs/locales & strip host executables
+          chmod -R u+w "$PREFIX_DIR"
+          rm -rf "$PREFIX_DIR/share/doc" "$PREFIX_DIR/share/info" "$PREFIX_DIR/share/man" "$PREFIX_DIR/share/locale"
+          find "$PREFIX_DIR/bin" "$PREFIX_DIR/libexec" -type f -executable -exec "${TOOLCHAIN}/llvm-strip" --strip-unneeded {} + 2>/dev/null || true
 
           mkdir -p "$RUNNER_TEMP/out"
           OUT="$RUNNER_TEMP/out/espcode-${ARCH}-${ABI}-${TAG}.zip"
