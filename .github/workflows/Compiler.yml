@@ -141,13 +141,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Free disk space on runner (~25-30 GB)
-        run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /usr/share/swift
-          df -h /
+      - name: Free disk space on runner (~35 GB)
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
 
       - name: Install crosstool-NG dependencies & Android NDK
         run: |
+          df -h /
           sudo apt-get update -qq
           sudo apt-get install -y -qq autoconf automake bison flex gawk gperf help2man \
             libncurses-dev libtool-bin make patch texinfo unzip xz-utils zstd python3
@@ -182,15 +189,31 @@ jobs:
 
           PREFIX_DIR="${RUNNER_TEMP}/stage-gcc/arduino-data/packages/esp32/tools/${ARCH}/14.2.0"
           ./ct-ng "${ARCH}"
-          sed -i '/^CT_CC_GCC_USE_GRAPHITE=/d; /^CT_ISL=/d; /^CT_ISL_NEEDED=/d; /^CT_DEBUG_GDB=/d' .config
+          sed -i \
+            -e '/^CT_CC_GCC_USE_GRAPHITE=/d' \
+            -e '/^CT_ISL=/d' \
+            -e '/^CT_ISL_NEEDED=/d' \
+            -e '/^CT_DEBUG_GDB=/d' \
+            -e '/^CT_LOG_PROGRESS_BAR=/d' \
+            -e '/^CT_EXTRA_CFLAGS_FOR_BUILD=/d' \
+            -e '/^CT_EXTRA_CFLAGS_FOR_HOST=/d' \
+            -e '/^CT_EXTRA_LDFLAGS_FOR_HOST=/d' \
+            -e '/^CT_CC_GCC_EXTRA_CONFIG_ARRAY=/d' \
+            .config
           {
             echo "CT_CANADIAN=y"
             echo "CT_HOST=\"${HOST_TRIPLE}\""
             echo "CT_HOST_PREFIX=\"${HOST_TRIPLE}-\""
             echo "CT_PREFIX_DIR=\"${PREFIX_DIR}\""
+            echo "CT_REMOVE_DOCS=y"
+            echo "CT_EXTRA_CFLAGS_FOR_BUILD=\"-O2 -g0\""
+            echo "CT_EXTRA_CFLAGS_FOR_HOST=\"-O2 -g0\""
+            echo "CT_EXTRA_LDFLAGS_FOR_HOST=\"-s\""
+            echo "CT_CC_GCC_EXTRA_CONFIG_ARRAY=\"--disable-libstdcxx-pch\""
             echo "# CT_CC_GCC_USE_GRAPHITE is not set"
             echo "# CT_ISL is not set"
             echo "# CT_DEBUG_GDB is not set"
+            echo "# CT_LOG_PROGRESS_BAR is not set"
           } >> .config
           ./ct-ng olddefconfig
 
@@ -225,12 +248,15 @@ jobs:
           export PATH="$RUNNER_TEMP/host-shims:$RUNNER_TEMP/build-target-tc/${ARCH}/bin:$PATH"
           "${HOST_TRIPLE}-gcc" -v
 
-          ./ct-ng build || { tail -n 120 build.log; exit 1; }
+          ./ct-ng build || { tail -n 120 build.log; df -h /; exit 1; }
 
           # Zero-compromise size trim: remove docs/locales & strip host executables
           chmod -R u+w "$PREFIX_DIR"
           rm -rf "$PREFIX_DIR/share/doc" "$PREFIX_DIR/share/info" "$PREFIX_DIR/share/man" "$PREFIX_DIR/share/locale"
           find "$PREFIX_DIR/bin" "$PREFIX_DIR/libexec" -type f -executable -exec "${TOOLCHAIN}/llvm-strip" --strip-unneeded {} + 2>/dev/null || true
+
+          # Reclaim ct-ng build scratch space before zipping
+          rm -rf "$RUNNER_TEMP/ct-ng/.build"
 
           mkdir -p "$RUNNER_TEMP/out"
           OUT="$RUNNER_TEMP/out/espcode-${ARCH}-${ABI}-${TAG}.zip"
@@ -255,66 +281,4 @@ jobs:
         env:
           REPO: ${{ github.repository }}
           TAG: ${{ github.event.inputs.release_tag || github.ref_name }}
-          CLI_VER: ${{ github.event.inputs.arduino_cli_version || '1.1.1' }}
-          CORE_VER: ${{ github.event.inputs.arduino_esp32_version || '3.2.0' }}
-        run: |
-          python3 - << 'EOF'
-          import hashlib, json, os, pathlib
-
-          repo = os.environ["REPO"]
-          tag = os.environ["TAG"]
-          cli_ver = os.environ["CLI_VER"]
-          core_ver = os.environ["CORE_VER"]
-          dist = pathlib.Path("dist")
-
-          def sha256(path: pathlib.Path) -> str:
-              h = hashlib.sha256()
-              with path.open("rb") as f:
-                  for chunk in iter(lambda: f.read(65536), b""):
-                      h.update(chunk)
-              return h.hexdigest()
-
-          artifacts = []
-          for z in sorted(dist.glob("*.zip")):
-              name = z.name
-              if name.startswith("espcode-cli-"):
-                  abi = "arm64-v8a" if "arm64-v8a" in name else "armeabi-v7a"
-                  comp, ver = "ARDUINO_CLI_AND_TOOLS", cli_ver
-              elif name.startswith("espcode-arduino-esp32-"):
-                  abi, comp, ver = "any", "ARDUINO_ESP32_CORE", core_ver
-              elif name.startswith("espcode-xtensa-esp-elf-"):
-                  abi = "arm64-v8a" if "arm64-v8a" in name else "armeabi-v7a"
-                  comp, ver = "XTENSA_ESP_ELF", "14.2.0"
-              elif name.startswith("espcode-riscv32-esp-elf-"):
-                  abi = "arm64-v8a" if "arm64-v8a" in name else "armeabi-v7a"
-                  comp, ver = "RISCV32_ESP_ELF", "14.2.0"
-              else:
-                  continue
-
-              artifacts.append({
-                  "id": z.stem,
-                  "component": comp,
-                  "abi": abi,
-                  "version": ver,
-                  "url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
-                  "sha256": sha256(z),
-                  "sizeBytes": z.stat().st_size,
-              })
-
-          manifest = {
-              "schemaVersion": 1,
-              "releaseTag": tag,
-              "artifacts": artifacts,
-          }
-          (dist / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-          print(json.dumps(manifest, indent=2))
-          EOF
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.event.inputs.release_tag || github.ref_name }}
-          name: "EspCode Toolchains ${{ github.event.inputs.release_tag || github.ref_name }}"
-          files: |
-            dist/*.zip
-            dist/manifest.json
+          CLI_VER: ${{ github.event.inputs.arduino
