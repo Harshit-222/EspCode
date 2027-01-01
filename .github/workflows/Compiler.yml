@@ -46,7 +46,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-go@v5
         with:
           go-version: "1.23"
@@ -63,14 +62,11 @@ jobs:
           CLI_VER="${{ github.event.inputs.arduino_cli_version || '1.1.1' }}"
           STAGE="$RUNNER_TEMP/stage-cli-${{ matrix.abi }}"
           mkdir -p "$STAGE/bin" "$RUNNER_TEMP/out"
-
           git clone --depth 1 --branch "v${CLI_VER}" https://github.com/arduino/arduino-cli.git "$RUNNER_TEMP/arduino-cli"
           cd "$RUNNER_TEMP/arduino-cli"
-          GOOS=android \
-          GOARCH="${{ matrix.goarch }}" \
-          CGO_ENABLED=1 \
-          CC="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/${{ matrix.cc_prefix }}-clang" \
-          go build -trimpath -ldflags="-s -w" -o "$STAGE/bin/arduino-cli" .
+          GOOS=android GOARCH="${{ matrix.goarch }}" CGO_ENABLED=1 \
+            CC="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/${{ matrix.cc_prefix }}-clang" \
+            go build -trimpath -ldflags="-s -w" -o "$STAGE/bin/arduino-cli" .
 
       - name: Build ctags for Android (${{ matrix.abi }})
         run: |
@@ -103,7 +99,6 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-
       - name: Download arduino-esp32 core & inject platform.local.txt
         run: |
           TAG="${{ github.event.inputs.release_tag || github.ref_name }}"
@@ -111,16 +106,13 @@ jobs:
           STAGE="$RUNNER_TEMP/stage-core"
           CORE_DIR="$STAGE/arduino-data/packages/esp32/hardware/esp32/${CORE_VER}"
           mkdir -p "$CORE_DIR" "$RUNNER_TEMP/out"
-
           curl -fsSL "https://github.com/espressif/arduino-esp32/releases/download/${CORE_VER}/esp32-${CORE_VER}.zip" -o /tmp/core.zip
           unzip -q /tmp/core.zip -d /tmp/core-extract
           rm -f /tmp/core.zip
           cp -r /tmp/core-extract/esp32-${CORE_VER}/* "$CORE_DIR/"
-
           if [ -f toolchain-builder/platform.local.txt ]; then
             cp toolchain-builder/platform.local.txt "$CORE_DIR/platform.local.txt"
           fi
-
           OUT="$RUNNER_TEMP/out/espcode-arduino-esp32-${CORE_VER}-${TAG}.zip"
           (cd "$STAGE" && zip -q -r "$OUT" arduino-data)
 
@@ -140,7 +132,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-
       - name: Free disk space on runner (~35 GB)
         uses: jlumbroso/free-disk-space@main
         with:
@@ -217,13 +208,11 @@ jobs:
           } >> .config
           ./ct-ng olddefconfig
 
-          # Download Espressif prebuilt x86_64 build->target toolchain required by CT_CANADIAN=y
           mkdir -p "$RUNNER_TEMP/build-target-tc"
           curl -fsSL "https://github.com/espressif/crosstool-NG/releases/download/esp-14.2.0_20241119/${ARCH}-14.2.0_20241119-x86_64-linux-gnu.tar.xz" -o /tmp/target-tc.tar.xz
           tar -xf /tmp/target-tc.tar.xz -C "$RUNNER_TEMP/build-target-tc"
           rm -f /tmp/target-tc.tar.xz
 
-          # Use exec wrappers (not symlinks) so NDK clang scripts and multi-call llvm/lld binaries resolve argv[0] correctly
           mkdir -p "$RUNNER_TEMP/host-shims"
           make_shim() {
             local name="$1"
@@ -250,12 +239,9 @@ jobs:
 
           ./ct-ng build || { tail -n 120 build.log; df -h /; exit 1; }
 
-          # Zero-compromise size trim: remove docs/locales & strip host executables
           chmod -R u+w "$PREFIX_DIR"
           rm -rf "$PREFIX_DIR/share/doc" "$PREFIX_DIR/share/info" "$PREFIX_DIR/share/man" "$PREFIX_DIR/share/locale"
           find "$PREFIX_DIR/bin" "$PREFIX_DIR/libexec" -type f -executable -exec "${TOOLCHAIN}/llvm-strip" --strip-unneeded {} + 2>/dev/null || true
-
-          # Reclaim ct-ng build scratch space before zipping
           rm -rf "$RUNNER_TEMP/ct-ng/.build"
 
           mkdir -p "$RUNNER_TEMP/out"
@@ -281,4 +267,58 @@ jobs:
         env:
           REPO: ${{ github.repository }}
           TAG: ${{ github.event.inputs.release_tag || github.ref_name }}
-          CLI_VER: ${{ github.event.inputs.arduino
+          CLI_VER: ${{ github.event.inputs.arduino_cli_version || '1.1.1' }}
+          CORE_VER: ${{ github.event.inputs.arduino_esp32_version || '3.2.0' }}
+        run: |
+          python3 - << 'EOF'
+          import hashlib, json, os, pathlib
+          repo, tag = os.environ["REPO"], os.environ["TAG"]
+          cli_ver, core_ver = os.environ["CLI_VER"], os.environ["CORE_VER"]
+          dist = pathlib.Path("dist")
+
+          def sha256(path: pathlib.Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          artifacts = []
+          for z in sorted(dist.glob("*.zip")):
+              name = z.name
+              if name.startswith("espcode-cli-"):
+                  abi = "arm64-v8a" if "arm64-v8a" in name else "armeabi-v7a"
+                  comp, ver = "ARDUINO_CLI_AND_TOOLS", cli_ver
+              elif name.startswith("espcode-arduino-esp32-"):
+                  abi, comp, ver = "any", "ARDUINO_ESP32_CORE", core_ver
+              elif name.startswith("espcode-xtensa-esp-elf-"):
+                  abi = "arm64-v8a" if "arm64-v8a" in name else "armeabi-v7a"
+                  comp, ver = "XTENSA_ESP_ELF", "14.2.0"
+              elif name.startswith("espcode-riscv32-esp-elf-"):
+                  abi = "arm64-v8a" if "arm64-v8a" in name else "armeabi-v7a"
+                  comp, ver = "RISCV32_ESP_ELF", "14.2.0"
+              else:
+                  continue
+              artifacts.append({
+                  "id": z.stem,
+                  "component": comp,
+                  "abi": abi,
+                  "version": ver,
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+                  "sha256": sha256(z),
+                  "sizeBytes": z.stat().st_size,
+              })
+
+          manifest = {"schemaVersion": 1, "releaseTag": tag, "artifacts": artifacts}
+          (dist / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          print(json.dumps(manifest, indent=2))
+          EOF
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.release_tag || github.ref_name }}
+          name: "EspCode Toolchains ${{ github.event.inputs.release_tag || github.ref_name }}"
+          files: |
+            dist/*.zip
+            dist/manifest.json
