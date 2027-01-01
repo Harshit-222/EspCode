@@ -193,6 +193,7 @@ jobs:
             -e '/^CT_LOG_PROGRESS_BAR=/d' \
             -e '/^CT_EXTRA_CFLAGS_FOR_BUILD=/d' \
             -e '/^CT_EXTRA_CFLAGS_FOR_HOST=/d' \
+            -e '/^CT_EXTRA_CXXFLAGS_FOR_HOST=/d' \
             -e '/^CT_EXTRA_LDFLAGS_FOR_HOST=/d' \
             -e '/^CT_CC_GCC_EXTRA_CONFIG_ARRAY=/d' \
             .config
@@ -203,7 +204,8 @@ jobs:
             echo "CT_PREFIX_DIR=\"${PREFIX_DIR}\""
             echo "CT_REMOVE_DOCS=y"
             echo "CT_EXTRA_CFLAGS_FOR_BUILD=\"-O2 -g0\""
-            echo "CT_EXTRA_CFLAGS_FOR_HOST=\"-O2 -g0\""
+            echo "CT_EXTRA_CFLAGS_FOR_HOST=\"-O2 -g0 -fPIC\""
+            echo "CT_EXTRA_CXXFLAGS_FOR_HOST=\"-O2 -g0 -fPIC\""
             echo "CT_EXTRA_LDFLAGS_FOR_HOST=\"-s\""
             echo "CT_CC_GCC_EXTRA_CONFIG_ARRAY=\"--disable-libstdcxx-pch\""
             echo "# CT_CC_GCC_USE_GRAPHITE is not set"
@@ -232,8 +234,8 @@ jobs:
             printf '#!/usr/bin/env bash\nexec %s "$@"\n' "$*" > "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-${name}"
             chmod +x "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-${name}"
           }
-          make_shim gcc "\"${CC_BIN}\""
-          make_shim g++ "\"${CXX_BIN}\""
+          make_shim gcc "\"${CC_BIN}\" -fPIC"
+          make_shim g++ "\"${CXX_BIN}\" -fPIC"
           make_shim as "\"${CC_BIN}\" -c"
           make_shim ld "\"${TOOLCHAIN}/ld.lld\""
           make_shim ar "\"${TOOLCHAIN}/llvm-ar\""
