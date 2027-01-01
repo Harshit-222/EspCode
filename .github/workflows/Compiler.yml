@@ -1,0 +1,276 @@
+name: Build EspCode Android Toolchains
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+      arduino_cli_version:
+        description: "arduino-cli version"
+        required: true
+        default: "1.1.1"
+      arduino_esp32_version:
+        description: "arduino-esp32 core version"
+        required: true
+        default: "3.2.0"
+  push:
+    tags:
+      - "toolchains-v*"
+
+permissions:
+  contents: write
+
+env:
+  NDK_VERSION: "r27c"
+  API_LEVEL: "26"
+  CTAGS_VERSION: "5.8-arduino11"
+
+jobs:
+  build-cli-and-tools:
+    name: Build arduino-cli & tools (${{ matrix.abi }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            goarch: arm64
+            ndk_triple: aarch64-linux-android
+            cc_prefix: aarch64-linux-android26
+          - abi: armeabi-v7a
+            goarch: arm
+            ndk_triple: arm-linux-androideabi
+            cc_prefix: armv7a-linux-androideabi26
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Install Android NDK ${{ env.NDK_VERSION }}
+        run: |
+          curl -fsSL "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip" -o /tmp/ndk.zip
+          unzip -q /tmp/ndk.zip -d /tmp
+          echo "ANDROID_NDK_HOME=/tmp/android-ndk-${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Build arduino-cli (GOOS=android CGO_ENABLED=1)
+        run: |
+          CLI_VER="${{ github.event.inputs.arduino_cli_version || '1.1.1' }}"
+          STAGE="$RUNNER_TEMP/stage-cli-${{ matrix.abi }}"
+          mkdir -p "$STAGE/bin" "$RUNNER_TEMP/out"
+
+          git clone --depth 1 --branch "v${CLI_VER}" https://github.com/arduino/arduino-cli.git "$RUNNER_TEMP/arduino-cli"
+          cd "$RUNNER_TEMP/arduino-cli"
+          GOOS=android \
+          GOARCH="${{ matrix.goarch }}" \
+          CGO_ENABLED=1 \
+          CC="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/${{ matrix.cc_prefix }}-clang" \
+          go build -trimpath -ldflags="-s -w" -o "$STAGE/bin/arduino-cli" .
+
+      - name: Build ctags for Android (${{ matrix.abi }})
+        run: |
+          STAGE="$RUNNER_TEMP/stage-cli-${{ matrix.abi }}"
+          TOOLCHAIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          git clone --depth 1 --branch "${CTAGS_VERSION}" https://github.com/arduino/ctags.git "$RUNNER_TEMP/ctags"
+          cd "$RUNNER_TEMP/ctags"
+          CC="${TOOLCHAIN}/${{ matrix.cc_prefix }}-clang" \
+          AR="${TOOLCHAIN}/llvm-ar" \
+          RANLIB="${TOOLCHAIN}/llvm-ranlib" \
+          ./configure --host="${{ matrix.ndk_triple }}" --disable-external-sort
+          make -j"$(nproc)"
+          cp ctags "$STAGE/bin/ctags"
+
+      - name: Package arduino-cli & tools zip
+        run: |
+          TAG="${{ github.event.inputs.release_tag || github.ref_name }}"
+          STAGE="$RUNNER_TEMP/stage-cli-${{ matrix.abi }}"
+          OUT="$RUNNER_TEMP/out/espcode-cli-${{ matrix.abi }}-${TAG}.zip"
+          (cd "$STAGE" && zip -q -r "$OUT" bin)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.abi }}
+          path: ${{ runner.temp }}/out/*.zip
+
+  package-esp32-core:
+    name: Package arduino-esp32 v3.x core
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download arduino-esp32 core & inject platform.local.txt
+        run: |
+          TAG="${{ github.event.inputs.release_tag || github.ref_name }}"
+          CORE_VER="${{ github.event.inputs.arduino_esp32_version || '3.2.0' }}"
+          STAGE="$RUNNER_TEMP/stage-core"
+          CORE_DIR="$STAGE/arduino-data/packages/esp32/hardware/esp32/${CORE_VER}"
+          mkdir -p "$CORE_DIR" "$RUNNER_TEMP/out"
+
+          curl -fsSL "https://github.com/espressif/arduino-esp32/releases/download/${CORE_VER}/esp32-${CORE_VER}.zip" -o /tmp/core.zip
+          unzip -q /tmp/core.zip -d /tmp/core-extract
+          cp -r /tmp/core-extract/esp32-${CORE_VER}/* "$CORE_DIR/"
+
+          if [ -f toolchain-builder/platform.local.txt ]; then
+            cp toolchain-builder/platform.local.txt "$CORE_DIR/platform.local.txt"
+          fi
+
+          OUT="$RUNNER_TEMP/out/espcode-arduino-esp32-${CORE_VER}-${TAG}.zip"
+          (cd "$STAGE" && zip -q -r "$OUT" arduino-data)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: esp32-core
+          path: ${{ runner.temp }}/out/*.zip
+
+  build-gcc-toolchains:
+    name: Build ${{ matrix.arch }} GCC for Android (${{ matrix.abi }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, armeabi-v7a]
+        arch: [xtensa-esp-elf, riscv32-esp-elf]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install crosstool-NG dependencies & Android NDK
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq autoconf automake bison flex gawk gperf help2man \
+            libncurses-dev libtool-bin make patch texinfo unzip xz-utils zstd python3
+          curl -fsSL "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip" -o /tmp/ndk.zip
+          unzip -q /tmp/ndk.zip -d /tmp
+          echo "ANDROID_NDK_HOME=/tmp/android-ndk-${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Canadian-cross build ${{ matrix.arch }} via espressif/crosstool-NG
+        run: |
+          TAG="${{ github.event.inputs.release_tag || github.ref_name }}"
+          ABI="${{ matrix.abi }}"
+          ARCH="${{ matrix.arch }}"
+          TOOLCHAIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          if [ "$ABI" = "arm64-v8a" ]; then
+            HOST_TRIPLE="aarch64-linux-android"
+            CC_BIN="${TOOLCHAIN}/aarch64-linux-android26-clang"
+            CXX_BIN="${TOOLCHAIN}/aarch64-linux-android26-clang++"
+          else
+            HOST_TRIPLE="arm-linux-androideabi"
+            CC_BIN="${TOOLCHAIN}/armv7a-linux-androideabi26-clang"
+            CXX_BIN="${TOOLCHAIN}/armv7a-linux-androideabi26-clang++"
+          fi
+
+          git clone --depth 1 --branch esp-14.2.0_20241119 https://github.com/espressif/crosstool-NG.git "$RUNNER_TEMP/ct-ng"
+          cd "$RUNNER_TEMP/ct-ng"
+          ./bootstrap
+          ./configure --enable-local
+          make -j"$(nproc)"
+
+          ./ct-ng "${ARCH}"
+          {
+            echo "CT_CANADIAN=y"
+            echo "CT_HOST=\"${HOST_TRIPLE}\""
+            echo "CT_HOST_PREFIX=\"${HOST_TRIPLE}-\""
+            echo "CT_PREFIX_DIR=\"${RUNNER_TEMP}/stage-gcc/arduino-data/packages/esp32/tools/${ARCH}/14.2.0\""
+          } >> .config
+          ./ct-ng olddefconfig
+
+          mkdir -p "$RUNNER_TEMP/host-shims"
+          ln -sf "$CC_BIN" "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-gcc"
+          ln -sf "$CXX_BIN" "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-g++"
+          ln -sf "${TOOLCHAIN}/llvm-ar" "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-ar"
+          ln -sf "${TOOLCHAIN}/llvm-ranlib" "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-ranlib"
+          ln -sf "${TOOLCHAIN}/llvm-strip" "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-strip"
+          export PATH="$RUNNER_TEMP/host-shims:$PATH"
+
+          ./ct-ng build || { tail -n 120 build.log; exit 1; }
+
+          mkdir -p "$RUNNER_TEMP/out"
+          OUT="$RUNNER_TEMP/out/espcode-${ARCH}-${ABI}-${TAG}.zip"
+          (cd "$RUNNER_TEMP/stage-gcc" && zip -q -r "$OUT" arduino-data)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gcc-${{ matrix.arch }}-${{ matrix.abi }}
+          path: ${{ runner.temp }}/out/*.zip
+
+  publish-release:
+    name: Generate manifest.json & publish GitHub Release
+    runs-on: ubuntu-24.04
+    needs: [build-cli-and-tools, package-esp32-core, build-gcc-toolchains]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate EspCode manifest.json
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.event.inputs.release_tag || github.ref_name }}
+          CLI_VER: ${{ github.event.inputs.arduino_cli_version || '1.1.1' }}
+          CORE_VER: ${{ github.event.inputs.arduino_esp32_version || '3.2.0' }}
+        run: |
+          python3 - << 'EOF'
+          import hashlib, json, os, pathlib
+
+          repo = os.environ["REPO"]
+          tag = os.environ["TAG"]
+          cli_ver = os.environ["CLI_VER"]
+          core_ver = os.environ["CORE_VER"]
+          dist = pathlib.Path("dist")
+
+          def sha256(path: pathlib.Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          artifacts = []
+          for z in sorted(dist.glob("*.zip")):
+              name = z.name
+              if name.startswith("espcode-cli-"):
+                  abi = "arm64-v8a" if "arm64-v8a" in name else "armeabi-v7a"
+                  comp, ver = "ARDUINO_CLI_AND_TOOLS", cli_ver
+              elif name.startswith("espcode-arduino-esp32-"):
+                  abi, comp, ver = "any", "ARDUINO_ESP32_CORE", core_ver
+              elif name.startswith("espcode-xtensa-esp-elf-"):
+                  abi = "arm64-v8a" if "arm64-v8a" in name else "armeabi-v7a"
+                  comp, ver = "XTENSA_ESP_ELF", "14.2.0"
+              elif name.startswith("espcode-riscv32-esp-elf-"):
+                  abi = "arm64-v8a" if "arm64-v8a" in name else "armeabi-v7a"
+                  comp, ver = "RISCV32_ESP_ELF", "14.2.0"
+              else:
+                  continue
+
+              artifacts.append({
+                  "id": z.stem,
+                  "component": comp,
+                  "abi": abi,
+                  "version": ver,
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+                  "sha256": sha256(z),
+                  "sizeBytes": z.stat().st_size,
+              })
+
+          manifest = {
+              "schemaVersion": 1,
+              "releaseTag": tag,
+              "artifacts": artifacts,
+          }
+          (dist / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          print(json.dumps(manifest, indent=2))
+          EOF
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.release_tag || github.ref_name }}
+          name: "EspCode Toolchains ${{ github.event.inputs.release_tag || github.ref_name }}"
+          files: |
+            dist/*.zip
+            dist/manifest.json
