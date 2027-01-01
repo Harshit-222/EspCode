@@ -183,23 +183,30 @@ jobs:
           curl -fsSL "https://github.com/espressif/crosstool-NG/releases/download/esp-14.2.0_20241119/${ARCH}-14.2.0_20241119-x86_64-linux-gnu.tar.xz" -o /tmp/target-tc.tar.xz
           tar -xf /tmp/target-tc.tar.xz -C "$RUNNER_TEMP/build-target-tc"
 
-          # Provide all required HOST tool shims checked by crosstool-NG.sh
+          # Use exec wrappers (not symlinks) so NDK clang scripts and multi-call llvm/lld binaries resolve argv[0] correctly
           mkdir -p "$RUNNER_TEMP/host-shims"
-          ln -sf "$CC_BIN" "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-gcc"
-          ln -sf "$CXX_BIN" "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-g++"
-          printf '#!/usr/bin/env bash\nexec "%s" -c "$@"\n' "$CC_BIN" > "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-as"
-          chmod +x "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-as"
-          ln -sf "${TOOLCHAIN}/ld.lld" "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-ld"
-          ln -sf "${TOOLCHAIN}/llvm-ar" "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-ar"
-          ln -sf "${TOOLCHAIN}/llvm-nm" "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-nm"
-          ln -sf "${TOOLCHAIN}/llvm-objcopy" "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-objcopy"
-          ln -sf "${TOOLCHAIN}/llvm-objdump" "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-objdump"
-          ln -sf "${TOOLCHAIN}/llvm-ranlib" "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-ranlib"
-          ln -sf "${TOOLCHAIN}/llvm-readelf" "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-readelf"
-          ln -sf "${TOOLCHAIN}/llvm-strip" "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-strip"
-          ln -sf "${TOOLCHAIN}/llvm-strings" "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-strings"
-          ln -sf "${TOOLCHAIN}/llvm-size" "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-size"
+          make_shim() {
+            local name="$1"
+            shift
+            printf '#!/usr/bin/env bash\nexec %s "$@"\n' "$*" > "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-${name}"
+            chmod +x "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-${name}"
+          }
+          make_shim gcc "\"${CC_BIN}\""
+          make_shim g++ "\"${CXX_BIN}\""
+          make_shim as "\"${CC_BIN}\" -c"
+          make_shim ld "\"${TOOLCHAIN}/ld.lld\""
+          make_shim ar "\"${TOOLCHAIN}/llvm-ar\""
+          make_shim nm "\"${TOOLCHAIN}/llvm-nm\""
+          make_shim objcopy "\"${TOOLCHAIN}/llvm-objcopy\""
+          make_shim objdump "\"${TOOLCHAIN}/llvm-objdump\""
+          make_shim ranlib "\"${TOOLCHAIN}/llvm-ranlib\""
+          make_shim readelf "\"${TOOLCHAIN}/llvm-readelf\""
+          make_shim strip "\"${TOOLCHAIN}/llvm-strip\""
+          make_shim strings "\"${TOOLCHAIN}/llvm-strings\""
+          make_shim size "\"${TOOLCHAIN}/llvm-size\""
+
           export PATH="$RUNNER_TEMP/host-shims:$RUNNER_TEMP/build-target-tc/${ARCH}/bin:$PATH"
+          "${HOST_TRIPLE}-gcc" -v
 
           ./ct-ng build || { tail -n 120 build.log; exit 1; }
 
