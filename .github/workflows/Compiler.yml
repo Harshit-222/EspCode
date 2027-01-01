@@ -174,6 +174,11 @@ jobs:
             --branch esp-14.2.0_20241119 \
             https://github.com/espressif/crosstool-NG.git "$RUNNER_TEMP/ct-ng"
           cd "$RUNNER_TEMP/ct-ng"
+
+          # Fix 32-bit Android GMP text-relocation / assembly link failure
+          sed -i 's/\*darwin\*/*darwin*|*android*/g' scripts/build/companion_libs/100-gmp.sh
+          sed -i 's/--with-pic/--with-pic" "--disable-assembly/g' scripts/build/companion_libs/100-gmp.sh
+
           ./bootstrap
           ./configure --enable-local
           make -j"$(nproc)"
@@ -214,6 +219,13 @@ jobs:
           rm -f /tmp/target-tc.tar.xz
 
           mkdir -p "$RUNNER_TEMP/host-shims"
+          # Strip Clang-only -Qunused-arguments when GCC build-libcpp calls Ubuntu GNU gcc/g++
+          for tool in gcc g++; do
+            printf '#!/usr/bin/env bash\nargs=()\nfor a in "$@"; do\n  [[ "$a" == "-Qunused-arguments" ]] || args+=("$a")\ndone\nexec /usr/bin/%s "${args[@]}"\n' "$tool" \
+              > "$RUNNER_TEMP/host-shims/${tool}"
+            chmod +x "$RUNNER_TEMP/host-shims/${tool}"
+          done
+
           make_shim() {
             local name="$1"
             shift
