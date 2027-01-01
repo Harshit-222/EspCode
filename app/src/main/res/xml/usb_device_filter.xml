@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Espressif native USB-Serial-JTAG & USB-OTG (ESP32-S2, S3, C3, C5, C6, H2) -->
+    <usb-device vendor-id="12346" /> <!-- 0x303A -->
+
+    <!-- Silicon Labs CP210x (CP2102, CP2102N, CP2104) -->
+    <usb-device vendor-id="4292" /> <!-- 0x10C4 -->
+
+    <!-- WCH CH340 / CH341 / CH9102 -->
+    <usb-device vendor-id="6790" /> <!-- 0x1A86 -->
+
+    <!-- FTDI FT232R / FT2232 / FT231X -->
+    <usb-device vendor-id="1027" /> <!-- 0x0403 -->
+
+    <!-- Prolific PL2303 -->
+    <usb-device vendor-id="1659" /> <!-- 0x067B -->
+</resources>

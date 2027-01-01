@@ -1,0 +1,7 @@
+# EspCode Android overrides for arduino-esp32 v3.x
+# Replaces desktop Python/bash hooks with Android-native binaries installed under filesDir/toolchains/<abi>/bin.
+
+tools.gen_esp32part.cmd={runtime.tools.espcode-tools.path}/gen_esp32part
+tools.esptool_py.path={runtime.tools.espcode-tools.path}
+tools.esptool_py.cmd=espcode-elf2image
+tools.configure_link_libs.cmd=/system/bin/sh "{runtime.platform.path}/tools/configure_link_libs.sh"
