@@ -1,0 +1,578 @@
+name: Build EspCode Android Toolchains
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag (must match toolchainTag in gradle.properties, e.g. toolchains-v0.1.0)"
+        required: true
+        default: "toolchains-v0.1.0"
+      arduino_cli_version:
+        description: "arduino-cli version"
+        required: true
+        default: "1.1.1"
+      arduino_esp32_version:
+        description: "arduino-esp32 core version"
+        required: true
+        default: "3.2.0"
+  push:
+    tags:
+      - "toolchains-v*"
+
+# Least privilege: only the publish job gets write access (see below).
+permissions:
+  contents: read
+
+concurrency:
+  group: toolchains-${{ github.event.inputs.release_tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  NDK_VERSION: "r27c"
+  API_LEVEL: "26"
+  CTAGS_VERSION: "5.8-arduino11"
+  CT_NG_TAG: "esp-14.2.0_20241119"
+  GCC_VERSION: "14.2.0"
+  # User-controlled values live in env and are only ever used as "$VAR" inside scripts
+  # (never pasted into the script text), which prevents script injection.
+  RELEASE_TAG: ${{ github.event.inputs.release_tag || github.ref_name }}
+  CLI_VERSION: ${{ github.event.inputs.arduino_cli_version || '1.1.1' }}
+  CORE_VERSION: ${{ github.event.inputs.arduino_esp32_version || '3.2.0' }}
+
+jobs:
+  # Tool folder names/versions differ between arduino-esp32 releases (esp-x32 vs xtensa-esp-elf-gcc ...).
+  # Read them from Espressif's official package index so our zips always match what platform.txt expects.
+  resolve-core-tools:
+    name: Resolve tool names & versions from the arduino-esp32 index
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      xtensa_tool: ${{ steps.resolve.outputs.xtensa_tool }}
+      xtensa_ver: ${{ steps.resolve.outputs.xtensa_ver }}
+      riscv_tool: ${{ steps.resolve.outputs.riscv_tool }}
+      riscv_ver: ${{ steps.resolve.outputs.riscv_ver }}
+      libs_tool: ${{ steps.resolve.outputs.libs_tool }}
+      libs_ver: ${{ steps.resolve.outputs.libs_ver }}
+      libs_url: ${{ steps.resolve.outputs.libs_url }}
+      libs_sha256: ${{ steps.resolve.outputs.libs_sha256 }}
+    steps:
+      - name: Resolve from package_esp32_index.json
+        id: resolve
+        run: |
+          python3 - << 'EOF'
+          import json, os, sys, urllib.request
+
+          core = os.environ["CORE_VERSION"]
+          url = "https://espressif.github.io/arduino-esp32/package_esp32_index.json"
+          with urllib.request.urlopen(url, timeout=60) as r:
+              idx = json.load(r)
+
+          pkg = next(p for p in idx["packages"] if p["name"] == "esp32")
+          plat = next((p for p in pkg["platforms"] if p["version"] == core), None)
+          if plat is None:
+              sys.exit(f"arduino-esp32 {core} not found in the package index")
+
+          deps = {d["name"]: d["version"] for d in plat["toolsDependencies"]}
+          print("toolsDependencies:", json.dumps(deps, indent=2))
+
+          def pick(label, names):
+              for n in names:
+                  if n in deps:
+                      return n, deps[n]
+              sys.exit(f"No {label} tool in toolsDependencies {sorted(deps)} (tried {names})")
+
+          out = {}
+          out["xtensa_tool"], out["xtensa_ver"] = pick("Xtensa GCC", ["esp-x32", "xtensa-esp-elf-gcc"])
+          out["riscv_tool"], out["riscv_ver"] = pick("RISC-V GCC", ["esp-rv32", "riscv32-esp-elf-gcc"])
+          out["libs_tool"], out["libs_ver"] = pick("SDK libs", ["esp32-arduino-libs"])
+
+          libs = next(
+              (t for t in pkg["tools"] if t["name"] == out["libs_tool"] and t["version"] == out["libs_ver"]),
+              None,
+          )
+          if libs is None:
+              sys.exit("esp32-arduino-libs entry not found in the index tools list")
+          system = libs["systems"][0]
+          out["libs_url"] = system["url"]
+          out["libs_sha256"] = system["checksum"].split(":", 1)[1]
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              for k, v in out.items():
+                  fh.write(f"{k}={v}\n")
+          print(json.dumps(out, indent=2))
+          EOF
+
+  build-cli-and-tools:
+    name: Build arduino-cli & tools (${{ matrix.abi }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            goarch: arm64
+            ndk_triple: aarch64-linux-android
+            cc_prefix: aarch64-linux-android26
+          - abi: armeabi-v7a
+            goarch: arm
+            ndk_triple: arm-linux-androideabi
+            cc_prefix: armv7a-linux-androideabi26
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Install Android NDK ${{ env.NDK_VERSION }}
+        run: |
+          curl -fsSL "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip" -o /tmp/ndk.zip
+          unzip -q /tmp/ndk.zip -d /tmp
+          rm -f /tmp/ndk.zip
+          echo "ANDROID_NDK_HOME=/tmp/android-ndk-${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Build arduino-cli (GOOS=android CGO_ENABLED=1)
+        run: |
+          STAGE="$RUNNER_TEMP/stage-cli-${{ matrix.abi }}"
+          mkdir -p "$STAGE/bin" "$RUNNER_TEMP/out"
+          git clone --depth 1 --branch "v${CLI_VERSION}" https://github.com/arduino/arduino-cli.git "$RUNNER_TEMP/arduino-cli"
+          cd "$RUNNER_TEMP/arduino-cli"
+          # -X stamps the version so `arduino-cli version` does not print "git-snapshot"
+          GOOS=android GOARCH="${{ matrix.goarch }}" CGO_ENABLED=1 \
+            CC="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/${{ matrix.cc_prefix }}-clang" \
+            go build -trimpath \
+              -ldflags="-s -w -X github.com/arduino/arduino-cli/internal/version.versionString=${CLI_VERSION}" \
+              -o "$STAGE/bin/arduino-cli" .
+
+      - name: Build ctags for Android (${{ matrix.abi }})
+        run: |
+          STAGE="$RUNNER_TEMP/stage-cli-${{ matrix.abi }}"
+          TOOLCHAIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          git clone --depth 1 --branch "${CTAGS_VERSION}" https://github.com/arduino/ctags.git "$RUNNER_TEMP/ctags"
+          cd "$RUNNER_TEMP/ctags"
+          CC="${TOOLCHAIN}/${{ matrix.cc_prefix }}-clang" \
+          AR="${TOOLCHAIN}/llvm-ar" \
+          RANLIB="${TOOLCHAIN}/llvm-ranlib" \
+          ./configure --host="${{ matrix.ndk_triple }}" --disable-external-sort
+          make -j"$(nproc)"
+          "${TOOLCHAIN}/llvm-strip" --strip-unneeded ctags || true
+          cp ctags "$STAGE/bin/ctags"
+
+      - name: Package arduino-cli & tools zip
+        run: |
+          STAGE="$RUNNER_TEMP/stage-cli-${{ matrix.abi }}"
+          OUT="$RUNNER_TEMP/out/espcode-cli-${{ matrix.abi }}-${RELEASE_TAG}.zip"
+          (cd "$STAGE" && zip -q -r "$OUT" bin)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.abi }}
+          path: ${{ runner.temp }}/out/*.zip
+
+  package-esp32-core:
+    name: Package arduino-esp32 core
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Download arduino-esp32 core
+        run: |
+          set -euo pipefail
+          STAGE="$RUNNER_TEMP/stage-core"
+          CORE_DIR="$STAGE/arduino-data/packages/esp32/hardware/esp32/${CORE_VERSION}"
+          mkdir -p "$CORE_DIR" "$RUNNER_TEMP/out"
+          curl -fsSL "https://github.com/espressif/arduino-esp32/releases/download/${CORE_VERSION}/esp32-${CORE_VERSION}.zip" -o /tmp/core.zip
+          unzip -q /tmp/core.zip -d /tmp/core-extract
+          rm -f /tmp/core.zip
+          cp -r /tmp/core-extract/esp32-${CORE_VERSION}/* "$CORE_DIR/"
+          test -f "$CORE_DIR/platform.txt" || { echo "platform.txt missing from the core archive"; exit 1; }
+          # NOTE: platform.local.txt is generated on-device by BuildEngine.prepareAndroidArduinoEnvironment();
+          # do not ship one here, it would be overwritten on every compile.
+          OUT="$RUNNER_TEMP/out/espcode-arduino-esp32-${CORE_VERSION}-${RELEASE_TAG}.zip"
+          (cd "$STAGE" && zip -q -r "$OUT" arduino-data)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: esp32-core
+          path: ${{ runner.temp }}/out/*.zip
+
+  # The GitHub core zip does NOT contain the precompiled SDK libraries or the bootloader ELFs.
+  # Desktop gets them as a separate tool from the board index; we repackage that tool.
+  package-esp32-libs:
+    name: Package esp32-arduino-libs (SDK libs + bootloaders)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: resolve-core-tools
+    env:
+      LIBS_TOOL: ${{ needs.resolve-core-tools.outputs.libs_tool }}
+      LIBS_VER: ${{ needs.resolve-core-tools.outputs.libs_ver }}
+      LIBS_URL: ${{ needs.resolve-core-tools.outputs.libs_url }}
+      LIBS_SHA256: ${{ needs.resolve-core-tools.outputs.libs_sha256 }}
+    steps:
+      - name: Download, verify and repackage
+        run: |
+          set -euo pipefail
+          STAGE="$RUNNER_TEMP/stage-libs"
+          DEST="$STAGE/arduino-data/packages/esp32/tools/${LIBS_TOOL}/${LIBS_VER}"
+          mkdir -p "$DEST" "$RUNNER_TEMP/out" /tmp/libs-extract
+          curl -fsSL "$LIBS_URL" -o /tmp/libs-archive
+          echo "${LIBS_SHA256}  /tmp/libs-archive" | sha256sum -c -
+          case "$LIBS_URL" in
+            *.zip)         unzip -q /tmp/libs-archive -d /tmp/libs-extract ;;
+            *.tar.gz|*.tgz) tar -xzf /tmp/libs-archive -C /tmp/libs-extract ;;
+            *.tar.bz2)     tar -xjf /tmp/libs-archive -C /tmp/libs-extract ;;
+            *.tar.xz)      tar -xJf /tmp/libs-archive -C /tmp/libs-extract ;;
+            *) echo "Unsupported archive type: $LIBS_URL"; exit 1 ;;
+          esac
+          # Some archives wrap everything in one top-level folder; flatten that.
+          shopt -s dotglob nullglob
+          entries=(/tmp/libs-extract/*)
+          if [ "${#entries[@]}" -eq 1 ] && [ -d "${entries[0]}" ]; then SRC="${entries[0]}"; else SRC="/tmp/libs-extract"; fi
+          cp -a "$SRC"/. "$DEST"/
+          # Sanity: bootloader ELFs must be present, the app needs them to build bootloader.bin
+          if ! find "$DEST" -name 'bootloader_*_80m.elf' | grep -q .; then
+            echo "No bootloader ELFs found in the libs archive; layout changed?"
+            find "$DEST" -maxdepth 3 | head -60
+            exit 1
+          fi
+          # Universal size optimization: strip DWARF debug info from all precompiled *.a SDK libs
+          # across ALL ESP32 chips (keeps every chip intact, cuts ~40-55% download & unpacked size).
+          mkdir -p /tmp/strip-tools
+          curl -fsSL "https://github.com/espressif/crosstool-NG/releases/download/${CT_NG_TAG}/xtensa-esp-elf-${GCC_VERSION}_20241119-x86_64-linux-gnu.tar.xz" -o /tmp/xt-strip.tar.xz
+          tar -xf /tmp/xt-strip.tar.xz -C /tmp/strip-tools "xtensa-esp-elf/bin/xtensa-esp-elf-strip"
+          curl -fsSL "https://github.com/espressif/crosstool-NG/releases/download/${CT_NG_TAG}/riscv32-esp-elf-${GCC_VERSION}_20241119-x86_64-linux-gnu.tar.xz" -o /tmp/rv-strip.tar.xz
+          tar -xf /tmp/rv-strip.tar.xz -C /tmp/strip-tools "riscv32-esp-elf/bin/riscv32-esp-elf-strip"
+          rm -f /tmp/xt-strip.tar.xz /tmp/rv-strip.tar.xz
+
+          XT_STRIP="/tmp/strip-tools/xtensa-esp-elf/bin/xtensa-esp-elf-strip"
+          RV_STRIP="/tmp/strip-tools/riscv32-esp-elf/bin/riscv32-esp-elf-strip"
+          for chip_dir in "$DEST"/*/; do
+            chip="$(basename "$chip_dir")"
+            case "$chip" in
+              esp32|esp32s2|esp32s3) STRIP_BIN="$XT_STRIP" ;;
+              *)                     STRIP_BIN="$RV_STRIP" ;;
+            esac
+            find "$chip_dir" -type f -name '*.a' -exec "$STRIP_BIN" --strip-debug {} + 2>/dev/null || true
+          done
+
+          OUT="$RUNNER_TEMP/out/espcode-esp32-arduino-libs-${LIBS_VER}-${RELEASE_TAG}.zip"
+          (cd "$STAGE" && zip -9 -q -r "$OUT" arduino-data)
+          ls -lh "$OUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: esp32-libs
+          path: ${{ runner.temp }}/out/*.zip
+
+  build-gcc-toolchains:
+    name: Build ${{ matrix.arch }} GCC for Android (${{ matrix.abi }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    needs: resolve-core-tools
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, armeabi-v7a]
+        arch: [xtensa-esp-elf, riscv32-esp-elf]
+    env:
+      XTENSA_TOOL: ${{ needs.resolve-core-tools.outputs.xtensa_tool }}
+      XTENSA_VER: ${{ needs.resolve-core-tools.outputs.xtensa_ver }}
+      RISCV_TOOL: ${{ needs.resolve-core-tools.outputs.riscv_tool }}
+      RISCV_VER: ${{ needs.resolve-core-tools.outputs.riscv_ver }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space on runner (~35 GB)
+        # Tag-pinned; pin to a full commit SHA if you want immutability.
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Install crosstool-NG dependencies & Android NDK
+        run: |
+          df -h /
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq autoconf automake bison flex gawk gperf help2man \
+            libncurses-dev libtool-bin make patch texinfo unzip xz-utils zstd python3
+          curl -fsSL "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip" -o /tmp/ndk.zip
+          unzip -q /tmp/ndk.zip -d /tmp
+          rm -f /tmp/ndk.zip
+          echo "ANDROID_NDK_HOME=/tmp/android-ndk-${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      # Source tarballs (gcc, binutils, newlib, gmp ...) are re-downloaded on every run otherwise.
+      - name: Restore crosstool-NG tarball cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ct-tarballs
+          key: ct-tarballs-${{ env.CT_NG_TAG }}-${{ matrix.arch }}
+          restore-keys: |
+            ct-tarballs-${{ env.CT_NG_TAG }}-
+
+      - name: Canadian-cross build ${{ matrix.arch }} via espressif/crosstool-NG
+        run: |
+          set -Eeuo pipefail
+          ABI="${{ matrix.abi }}"
+          ARCH="${{ matrix.arch }}"
+          TOOLCHAIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          if [ "$ABI" = "arm64-v8a" ]; then
+            HOST_TRIPLE="aarch64-linux-android"
+            CC_BIN="${TOOLCHAIN}/aarch64-linux-android26-clang"
+            CXX_BIN="${TOOLCHAIN}/aarch64-linux-android26-clang++"
+          else
+            HOST_TRIPLE="arm-linux-androideabi"
+            CC_BIN="${TOOLCHAIN}/armv7a-linux-androideabi26-clang"
+            CXX_BIN="${TOOLCHAIN}/armv7a-linux-androideabi26-clang++"
+          fi
+
+          # Folder name + version must equal what arduino-esp32's platform.txt expects (from the index).
+          if [ "$ARCH" = "xtensa-esp-elf" ]; then
+            TOOL_NAME="$XTENSA_TOOL"; TOOL_VER="$XTENSA_VER"
+          else
+            TOOL_NAME="$RISCV_TOOL"; TOOL_VER="$RISCV_VER"
+          fi
+          PREFIX_DIR="${RUNNER_TEMP}/stage-gcc/arduino-data/packages/esp32/tools/${TOOL_NAME}/${TOOL_VER}"
+          echo "PREFIX_DIR=${PREFIX_DIR}" >> "$GITHUB_ENV"
+          echo "Installing to ${PREFIX_DIR}"
+
+          git clone --depth 1 --recurse-submodules --shallow-submodules \
+            --branch "${CT_NG_TAG}" \
+            https://github.com/espressif/crosstool-NG.git "$RUNNER_TEMP/ct-ng"
+          cd "$RUNNER_TEMP/ct-ng"
+
+          # Fix 32-bit Android GMP text-relocation / assembly link failure (fails loudly if it no longer applies)
+          bash "$GITHUB_WORKSPACE/toolchain-builder/patch-crosstool-ng.sh"
+
+          ./bootstrap
+          ./configure --enable-local
+          make -j"$(nproc)"
+
+          mkdir -p "$RUNNER_TEMP/ct-tarballs"
+          ./ct-ng "${ARCH}"
+          sed -i \
+            -e '/^CT_CC_GCC_USE_GRAPHITE=/d' \
+            -e '/^CT_ISL=/d' \
+            -e '/^CT_ISL_NEEDED=/d' \
+            -e '/^CT_DEBUG_GDB=/d' \
+            -e '/^CT_LOG_PROGRESS_BAR=/d' \
+            -e '/^CT_STRIP_HOST_TOOLCHAIN_EXECUTABLES=/d' \
+            -e '/^CT_EXTRA_CFLAGS_FOR_BUILD=/d' \
+            -e '/^CT_EXTRA_CFLAGS_FOR_HOST=/d' \
+            -e '/^CT_EXTRA_CXXFLAGS_FOR_HOST=/d' \
+            -e '/^CT_EXTRA_LDFLAGS_FOR_HOST=/d' \
+            -e '/^CT_CC_GCC_EXTRA_CONFIG_ARRAY=/d' \
+            -e '/^CT_LOCAL_TARBALLS_DIR=/d' \
+            -e '/^CT_SAVE_TARBALLS=/d' \
+            .config
+          {
+            echo "CT_CANADIAN=y"
+            echo "CT_HOST=\"${HOST_TRIPLE}\""
+            echo "CT_HOST_PREFIX=\"${HOST_TRIPLE}-\""
+            echo "CT_PREFIX_DIR=\"${PREFIX_DIR}\""
+            echo "CT_REMOVE_DOCS=y"
+            echo "CT_LOCAL_TARBALLS_DIR=\"${RUNNER_TEMP}/ct-tarballs\""
+            echo "CT_SAVE_TARBALLS=y"
+            echo "CT_EXTRA_CFLAGS_FOR_BUILD=\"-O2 -g0\""
+            echo "CT_EXTRA_CFLAGS_FOR_HOST=\"-O2 -g0 -fPIC\""
+            echo "CT_EXTRA_CXXFLAGS_FOR_HOST=\"-O2 -g0 -fPIC\""
+            echo "CT_EXTRA_LDFLAGS_FOR_HOST=\"-s -Wl,--no-relax\""
+            echo "CT_CC_GCC_EXTRA_CONFIG_ARRAY=\"--disable-libstdcxx-pch\""
+            echo "# CT_CC_GCC_USE_GRAPHITE is not set"
+            echo "# CT_ISL is not set"
+            echo "# CT_DEBUG_GDB is not set"
+            echo "# CT_LOG_PROGRESS_BAR is not set"
+            echo "# CT_STRIP_HOST_TOOLCHAIN_EXECUTABLES is not set"
+          } >> .config
+          ./ct-ng olddefconfig
+
+          mkdir -p "$RUNNER_TEMP/build-target-tc"
+          curl -fsSL "https://github.com/espressif/crosstool-NG/releases/download/${CT_NG_TAG}/${ARCH}-${GCC_VERSION}_20241119-x86_64-linux-gnu.tar.xz" -o /tmp/target-tc.tar.xz
+          tar -xf /tmp/target-tc.tar.xz -C "$RUNNER_TEMP/build-target-tc"
+          rm -f /tmp/target-tc.tar.xz
+
+          mkdir -p "$RUNNER_TEMP/host-shims"
+          # Strip Clang-only -Qunused-arguments when GCC build-libcpp calls Ubuntu GNU gcc/g++
+          # The ${HOST_TRIPLE}-gcc/g++ shims below also answer the GCC-only -print-multi-*directory
+          # queries with "." (no multilib on the Android host); the NDK clang rejects those flags,
+          # which killed the riscv32 "final gcc compiler" step.
+          for tool in gcc g++; do
+            printf '#!/usr/bin/env bash\nargs=()\nfor a in "$@"; do\n  [[ "$a" == "-Qunused-arguments" ]] || args+=("$a")\ndone\nexec /usr/bin/%s "${args[@]}"\n' "$tool" \
+              > "$RUNNER_TEMP/host-shims/${tool}"
+            chmod +x "$RUNNER_TEMP/host-shims/${tool}"
+          done
+
+          make_shim() {
+            local name="$1"
+            shift
+            printf '#!/usr/bin/env bash\nexec %s "$@"\n' "$*" > "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-${name}"
+            chmod +x "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-${name}"
+          }
+          for pair in "gcc:${CC_BIN}" "g++:${CXX_BIN}"; do
+            name="${pair%%:*}"
+            bin="${pair#*:}"
+            printf '#!/usr/bin/env bash\nargs=()\nfor a in "$@"; do\n  case "$a" in -print-multi-os-directory|-print-multi-directory) echo .; exit 0 ;; -print-multi-lib) echo ".;"; exit 0 ;; -no-pie|-fno-PIE|-fno-pie|-fno-PIC|-fno-pic) continue ;; esac\n  args+=("$a")\ndone\nexec "%s" -fPIC "${args[@]}"\n' "$bin" > "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-${name}"
+            chmod +x "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-${name}"
+          done
+          make_shim as "\"${CC_BIN}\" -c"
+          make_shim ld "\"${TOOLCHAIN}/ld.lld\" --no-relax"
+          make_shim ar "\"${TOOLCHAIN}/llvm-ar\""
+          make_shim nm "\"${TOOLCHAIN}/llvm-nm\""
+          make_shim objcopy "\"${TOOLCHAIN}/llvm-objcopy\""
+          make_shim objdump "\"${TOOLCHAIN}/llvm-objdump\""
+          make_shim ranlib "\"${TOOLCHAIN}/llvm-ranlib\""
+          make_shim readelf "\"${TOOLCHAIN}/llvm-readelf\""
+          printf '#!/usr/bin/env bash\nargs=()\nfor a in "$@"; do [[ "$a" == "-v" ]] || args+=("$a"); done\nexec "%s" "${args[@]}"\n' "${TOOLCHAIN}/llvm-strip" > "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-strip"
+          chmod +x "$RUNNER_TEMP/host-shims/${HOST_TRIPLE}-strip"
+          make_shim strings "\"${TOOLCHAIN}/llvm-strings\""
+          make_shim size "\"${TOOLCHAIN}/llvm-size\""
+
+          export PATH="$RUNNER_TEMP/host-shims:$RUNNER_TEMP/build-target-tc/${ARCH}/bin:$PATH"
+          "${HOST_TRIPLE}-gcc" -v
+
+          ./ct-ng build || { tail -n 120 build.log; df -h /; exit 1; }
+
+          chmod -R u+w "$PREFIX_DIR"
+          rm -rf "$PREFIX_DIR/share/doc" "$PREFIX_DIR/share/info" "$PREFIX_DIR/share/man" "$PREFIX_DIR/share/locale"
+          # Remove unused host diagnostics/coverage tools while keeping all compilers, linkers, and binutils
+          rm -f "$PREFIX_DIR/bin/${ARCH}-gcov" "$PREFIX_DIR/bin/${ARCH}-gcov-tool"                 "$PREFIX_DIR/bin/${ARCH}-gcov-dump" "$PREFIX_DIR/bin/${ARCH}-lto-dump"                 "$PREFIX_DIR/bin/${ARCH}-gprof"
+          find "$PREFIX_DIR/bin" "$PREFIX_DIR/libexec" -type f -executable -exec "${TOOLCHAIN}/llvm-strip" --strip-unneeded {} + 2>/dev/null || true
+          # Strip DWARF debug info from target static libraries (libc.a, libstdc++.a, libgcc.a, libm.a)
+          TARGET_STRIP="$RUNNER_TEMP/build-target-tc/${ARCH}/bin/${ARCH}-strip"
+          if [ -x "$TARGET_STRIP" ]; then
+            find "$PREFIX_DIR" -type f -name '*.a' -exec "$TARGET_STRIP" --strip-debug {} + 2>/dev/null || true
+          fi
+          rm -rf "$RUNNER_TEMP/ct-ng/.build"
+
+          mkdir -p "$RUNNER_TEMP/out"
+          OUT="$RUNNER_TEMP/out/espcode-${ARCH}-${ABI}-${RELEASE_TAG}.zip"
+          (cd "$RUNNER_TEMP/stage-gcc" && zip -9 -q -r "$OUT" arduino-data)
+
+      # Catch "builds fine but cannot run on the phone" before anything is published.
+      - name: Verify toolchain (target CPU, cc1 present)
+        run: |
+          set -euo pipefail
+          READELF="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          case "${{ matrix.abi }}" in
+            arm64-v8a)   WANT="AArch64" ;;
+            armeabi-v7a) WANT="ARM" ;;
+          esac
+          machine() { "$READELF" -h "$1" | awk -F: '/Machine:/ {gsub(/^[ \t]+/, "", $2); print $2}'; }
+
+          GCC_BIN="$PREFIX_DIR/bin/${{ matrix.arch }}-gcc"
+          test -f "$GCC_BIN" || { echo "missing $GCC_BIN"; ls -la "$PREFIX_DIR/bin" || true; exit 1; }
+          [ "$(machine "$GCC_BIN")" = "$WANT" ] || { echo "gcc driver is not $WANT: $(machine "$GCC_BIN")"; exit 1; }
+
+          CC1="$(find "$PREFIX_DIR/libexec/gcc" -type f -name cc1 | head -n 1)"
+          test -n "$CC1" || { echo "cc1 not found under libexec/gcc"; exit 1; }
+          [ "$(machine "$CC1")" = "$WANT" ] || { echo "cc1 is not $WANT: $(machine "$CC1")"; exit 1; }
+          echo "OK: $GCC_BIN and $CC1 are $WANT binaries"
+          # The app wraps xtensa-esp32*-elf-gcc with -mdynconfig=xtensa_<chip>.so, so that file must ship.
+          if [ "${{ matrix.arch }}" = "xtensa-esp-elf" ]; then
+            if find "$PREFIX_DIR" -name 'xtensa_esp32.so' | grep -q .; then
+              echo "OK: xtensa dynconfig present"
+            else
+              echo "::warning::xtensa_esp32.so not found in the toolchain; on-device builds use -mdynconfig=xtensa_esp32.so"
+            fi
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gcc-${{ matrix.arch }}-${{ matrix.abi }}
+          path: ${{ runner.temp }}/out/*.zip
+
+  publish-release:
+    name: Generate manifest.json & publish GitHub Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: [resolve-core-tools, build-cli-and-tools, package-esp32-core, package-esp32-libs, build-gcc-toolchains]
+    permissions:
+      contents: write
+    env:
+      REPO: ${{ github.repository }}
+      LIBS_VER: ${{ needs.resolve-core-tools.outputs.libs_ver }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate EspCode manifest.json
+        run: |
+          python3 - << 'EOF'
+          import hashlib, json, os, pathlib, sys
+
+          repo, tag = os.environ["REPO"], os.environ["RELEASE_TAG"]
+          cli_ver, core_ver = os.environ["CLI_VERSION"], os.environ["CORE_VERSION"]
+          libs_ver, gcc_ver = os.environ["LIBS_VER"], os.environ["GCC_VERSION"]
+          dist = pathlib.Path("dist")
+
+          def sha256(path: pathlib.Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def abi_of(name):
+              return "arm64-v8a" if "arm64-v8a" in name else "armeabi-v7a"
+
+          artifacts = []
+          for z in sorted(dist.glob("*.zip")):
+              name = z.name
+              if name.startswith("espcode-cli-"):
+                  abi, comp, ver = abi_of(name), "ARDUINO_CLI_AND_TOOLS", cli_ver
+              elif name.startswith("espcode-arduino-esp32-"):
+                  abi, comp, ver = "any", "ARDUINO_ESP32_CORE", core_ver
+              elif name.startswith("espcode-esp32-arduino-libs-"):
+                  abi, comp, ver = "any", "ESP32_ARDUINO_LIBS", libs_ver
+              elif name.startswith("espcode-xtensa-esp-elf-"):
+                  abi, comp, ver = abi_of(name), "XTENSA_ESP_ELF", gcc_ver
+              elif name.startswith("espcode-riscv32-esp-elf-"):
+                  abi, comp, ver = abi_of(name), "RISCV32_ESP_ELF", gcc_ver
+              else:
+                  continue
+              artifacts.append({
+                  "id": z.stem,
+                  "component": comp,
+                  "abi": abi,
+                  "version": ver,
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+                  "sha256": sha256(z),
+                  "sizeBytes": z.stat().st_size,
+              })
+
+          # Never publish an incomplete release: every ABI needs every component the app asks for.
+          have = {(a["component"], a["abi"]) for a in artifacts}
+          missing = []
+          for abi in ("arm64-v8a", "armeabi-v7a"):
+              for comp in ("ARDUINO_CLI_AND_TOOLS", "XTENSA_ESP_ELF", "RISCV32_ESP_ELF"):
+                  if (comp, abi) not in have:
+                      missing.append(f"{comp}/{abi}")
+          for comp in ("ARDUINO_ESP32_CORE", "ESP32_ARDUINO_LIBS"):
+              if (comp, "any") not in have:
+                  missing.append(f"{comp}/any")
+          if missing:
+              sys.exit("Refusing to publish, missing artifacts: " + ", ".join(missing))
+
+          manifest = {"schemaVersion": 1, "releaseTag": tag, "artifacts": artifacts}
+          (dist / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          print(json.dumps(manifest, indent=2))
+          EOF
+          (cd dist && sha256sum *.zip manifest.json > SHA256SUMS)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: "EspCode Toolchains ${{ env.RELEASE_TAG }}"
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.zip
+            dist/manifest.json
+            dist/SHA256SUMS

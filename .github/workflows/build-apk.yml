@@ -1,0 +1,137 @@
+name: Test and Build EspCode APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    tags:
+      - "v*"
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Run Tests & Build release APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read versionName
+        id: ver
+        run: |
+          VERSION="$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      # A tag must match the app version, otherwise the release and the APK disagree.
+      - name: Check tag matches versionName
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          if [ "${GITHUB_REF_NAME}" != "v${VERSION}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match versionName ${VERSION} in app/build.gradle.kts"
+            exit 1
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run core JVM unit tests
+        run: ./gradlew --no-daemon :core-project:test :core-usb-flasher:test :core-serial:test :core-toolchain:test :core-compiler:test
+
+      # Updates only install over an existing app when every release is signed with the SAME key.
+      # A fresh CI runner creates a new debug key each run, so tag builds require the real keystore.
+      - name: Prepare release signing key
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ESPCODE_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "${KEYSTORE_B64}" ]; then
+            echo "${KEYSTORE_B64}" | base64 -d > "${RUNNER_TEMP}/espcode-release.jks"
+            echo "ESPCODE_KEYSTORE_FILE=${RUNNER_TEMP}/espcode-release.jks" >> "$GITHUB_ENV"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+              echo "::error::Release tags need the ESPCODE_KEYSTORE_BASE64, ESPCODE_KEYSTORE_PASSWORD, ESPCODE_KEY_ALIAS and ESPCODE_KEY_PASSWORD secrets (see README, 'Releasing the app')."
+              exit 1
+            fi
+            echo "::warning::No signing secrets: building the release variant with the debug key (CI validation only, not publishable)."
+          fi
+
+      # Builds the real, minified (R8) release variant so shrinker problems show up in CI, not on users' phones.
+      - name: Build release APK
+        env:
+          ESPCODE_KEYSTORE_PASSWORD: ${{ secrets.ESPCODE_KEYSTORE_PASSWORD }}
+          ESPCODE_KEY_ALIAS: ${{ secrets.ESPCODE_KEY_ALIAS }}
+          ESPCODE_KEY_PASSWORD: ${{ secrets.ESPCODE_KEY_PASSWORD }}
+        run: ./gradlew --no-daemon :app:assembleRelease
+
+      - name: Verify and name the APK
+        id: apk
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          SIGNED: ${{ steps.signing.outputs.signed }}
+        run: |
+          set -euo pipefail
+          BT="$(ls -d "${ANDROID_HOME}"/build-tools/* | sort -V | tail -n 1)"
+          SRC="app/build/outputs/apk/release/app-release.apk"
+          test -f "$SRC" || { echo "::error::$SRC not found"; ls -R app/build/outputs/apk | head -30; exit 1; }
+
+          "${BT}/apksigner" verify --print-certs "$SRC" | tee /tmp/certs.txt
+          "${BT}/aapt2" dump badging "$SRC" | grep -E "^package:|^sdkVersion|^targetSdkVersion" || true
+
+          if [ "$SIGNED" = "true" ]; then
+            OUT_NAME="EspCode-v${VERSION}.apk"
+          else
+            OUT_NAME="EspCode-v${VERSION}-ci-debugkey-NOT-FOR-RELEASE.apk"
+          fi
+          mkdir -p dist
+          cp "$SRC" "dist/${OUT_NAME}"
+          (cd dist && sha256sum "${OUT_NAME}" > "${OUT_NAME}.sha256")
+          {
+            echo "### ${OUT_NAME}"
+            echo '```'
+            grep -E "certificate SHA-256 digest" /tmp/certs.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "name=${OUT_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: espcode-apk
+          path: dist/*
+
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - name: Download built APK
+        uses: actions/download-artifact@v4
+        with:
+          name: espcode-apk
+          path: dist
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "EspCode ${{ github.ref_name }}"
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: dist/*
