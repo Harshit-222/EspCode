@@ -615,6 +615,7 @@ class EditorViewModel(
                 serialMonitorService.start(scope, _uiState.value.serialBaudRate)
             }.onSuccess {
                 debugLogCollector.log("SERIAL", "Connected at ${_uiState.value.serialBaudRate} baud")
+                refreshUsbDevices()
                 _uiState.update { it.copy(activeBottomTab = BottomPaneTab.SERIAL, errorMessage = null) }
             }.onFailure { err ->
                 logError("SERIAL", err.message ?: "Failed to open USB serial port")

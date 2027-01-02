@@ -46,7 +46,7 @@ fun ConsolePane(
 ) {
     val colors = MaterialTheme.colorScheme
     val listState = rememberLazyListState()
-    LaunchedEffect(state.consoleOutput.size) {
+    LaunchedEffect(state.consoleOutput) {
         if (state.consoleOutput.isNotEmpty()) {
             listState.scrollToItem(state.consoleOutput.lastIndex)
         }
